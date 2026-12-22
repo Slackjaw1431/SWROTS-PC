@@ -26,6 +26,7 @@
 #include "audio/audio.h"
 #include "core/log.h"
 #include "core/patch.h"
+#include "core/settings.h"
 #include "debug/console.h"
 #include "game/characters.h"
 #include "game/classsetup.h"
@@ -2348,7 +2349,7 @@ int L_cutscene_state(lua_State* L)
 // mistake (Start to pause) does not skip it.
 int L_skip_pressed(lua_State* L)
 {
-    if (g_InCutscene && g_Held && input::TakeHeldPress()) {
+    if (g_InCutscene && g_Held && input::TakeHeldPress() && GetSettings().allowSkipCutscenes) {
         if (Now() - g_SkipAskedAt < 3.0) {
             g_Skip = true;
             StopDialogueLines(); // (a skipped scene's lines end with it)

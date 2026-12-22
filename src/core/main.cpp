@@ -36,13 +36,16 @@
 #include "game/hvv.h"
 #include "game/missions.h"
 #include "game/missionsmenu.h"
+#include "game/quitmenu.h"
 #include "game/hvvmenu.h"
 #include "game/menus.h"
+#include "game/graphicsmenu.h"
 #include "game/prompts.h"
 #include "game/game.h"
 #include "game/resources.h"
 #include "game/roster.h"
 #include "game/versus.h"
+#include "game/widescreen.h"
 #include "d3d/d3d.h"
 #include "input/controls.h"
 #include "kernel/kernel.h"
@@ -188,6 +191,7 @@ static void StartGame(const void* launchData)
     game::InstallAnimationAliases();
     game::InstallCharacters();
     game::InstallMenus();
+    game::InstallGraphicsMenu();
     game::InstallPrompts(g_Boot.paths.cache);
     game::InstallCoop();
     game::InstallCustomMaps(g_Boot.paths.mods);
@@ -196,9 +200,11 @@ static void StartGame(const void* launchData)
     game::InstallHvvMenu();
     game::InstallMissions(g_Boot.paths.mods);
     game::InstallMissionsMenu();
+    game::InstallQuitMenu();
     game::InstallResourceHooks(g_Boot.paths.gameData, g_Boot.paths.mods, g_Boot.paths.cache, g_Boot.dumpDir,
         g_Boot.logResources);
     game::InstallFreeCamera();
+    game::InstallWidescreen();
     audio::InitXboxGlobals();
 
     const XbeHeader& h = g_Xbe.Header();

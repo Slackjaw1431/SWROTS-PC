@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/log.h"
+#include "core/settings.h"
 #include "d3d/recorder.h"
 #include "kernel/mm.h"
 
@@ -318,7 +319,32 @@ struct HostTexture {
     DWORD palette = 0;
     uint32_t bytes = 0;
     DWORD lastUsed = 0;
+    UINT upscale = 1;
 };
+
+// Upscale static colour assets after Xbox format conversion. Keeping the original
+// mip count and scaling every level preserves the game's LOD choices and UVs.
+void UpscaleArgb(const uint8_t* src, UINT srcPitch, uint8_t* dst, UINT dstPitch, UINT w, UINT h, UINT factor)
+{
+    for (UINT y = 0; y < h * factor; ++y) {
+        const UINT y0 = y / factor, y1 = std::min(y0 + 1, h - 1);
+        const UINT fy = (y % factor) * 256 / factor;
+        const auto* a = reinterpret_cast<const uint32_t*>(src + size_t(y0) * srcPitch);
+        const auto* b = reinterpret_cast<const uint32_t*>(src + size_t(y1) * srcPitch);
+        auto* out = reinterpret_cast<uint32_t*>(dst + size_t(y) * dstPitch);
+        for (UINT x = 0; x < w * factor; ++x) {
+            const UINT x0 = x / factor, x1 = std::min(x0 + 1, w - 1);
+            const UINT fx = (x % factor) * 256 / factor;
+            uint32_t color = 0;
+            for (UINT shift = 0; shift < 32; shift += 8) {
+                const UINT top = (((a[x0] >> shift) & 255) * (256 - fx) + ((a[x1] >> shift) & 255) * fx) >> 8;
+                const UINT bottom = (((b[x0] >> shift) & 255) * (256 - fx) + ((b[x1] >> shift) & 255) * fx) >> 8;
+                color |= ((top * (256 - fy) + bottom * fy) >> 8) << shift;
+            }
+            out[x] = color;
+        }
+    }
+}
 
 std::unordered_map<DWORD, HostTexture> g_Textures;
 DWORD g_TextureFrame = 0;
@@ -343,6 +369,15 @@ IDirect3DBaseTexture9* UploadTexture(BaseTexture* texture, Palette* palette)
         return nullptr;
     }
 
+    // Render targets, videos, compressed/volume/cube textures and non-colour data
+    // retain their native sizes. A device can decline very large textures.
+    const UINT requestedScale = UINT(GetSettings().textureScale);
+    D3DCAPS9 caps{};
+    Device()->GetDeviceCaps(&caps);
+    const UINT upscale = d.fi.swizzled && !d.cube && !d.volume && !d.fi.compressed &&
+        d.fi.host == D3DFMT_A8R8G8B8 && d.width <= caps.MaxTextureWidth / requestedScale &&
+        d.height <= caps.MaxTextureHeight / requestedScale ? requestedScale : 1;
+
     const uint8_t* data = ResourceData(texture);
     uint32_t bytes = d.faceBytes * (d.cube ? 6 : 1);
     const uint32_t* pal = nullptr;
@@ -355,13 +390,13 @@ IDirect3DBaseTexture9* UploadTexture(BaseTexture* texture, Palette* palette)
     HostTexture& ht = g_Textures[texture->Data];
     bool dataChanged = kernel::ConsumeWrites(data, bytes);
     bool paletteChanged = pal && kernel::ConsumeWrites(pal, 1024);
-    if (ht.texture && ht.format == texture->Format && ht.size == texture->Size && ht.palette == palKey && !dataChanged &&
+    if (ht.texture && ht.format == texture->Format && ht.size == texture->Size && ht.palette == palKey && ht.upscale == upscale && !dataChanged &&
         !paletteChanged) {
         ht.lastUsed = g_TextureFrame;
         return ht.texture;
     }
 
-    bool recreate = !ht.texture || ht.format != texture->Format || ht.size != texture->Size;
+    bool recreate = !ht.texture || ht.format != texture->Format || ht.size != texture->Size || ht.upscale != upscale;
     if (recreate && ht.texture) {
         ht.texture->Release();
         ht.texture = nullptr;
@@ -376,7 +411,7 @@ IDirect3DBaseTexture9* UploadTexture(BaseTexture* texture, Palette* palette)
             hr = Device()->CreateVolumeTexture(d.width, d.height, d.depth, d.levels, D3DUSAGE_DYNAMIC, d.fi.host, D3DPOOL_DEFAULT,
                 reinterpret_cast<IDirect3DVolumeTexture9**>(&ht.texture), nullptr);
         else
-            hr = Device()->CreateTexture(d.width, d.height, d.levels, D3DUSAGE_DYNAMIC, d.fi.host, D3DPOOL_DEFAULT,
+            hr = Device()->CreateTexture(d.width * upscale, d.height * upscale, d.levels, D3DUSAGE_DYNAMIC, d.fi.host, D3DPOOL_DEFAULT,
                 reinterpret_cast<IDirect3DTexture9**>(&ht.texture), nullptr);
         LOG_DEBUG("Texture %08lX: %ux%u fmt %02lX levels %u%s%s", texture->Data, d.width, d.height, d.xboxFormat, d.levels,
             d.cube ? " cube" : "", d.fi.swizzled ? " swizzled" : "");
@@ -420,7 +455,14 @@ IDirect3DBaseTexture9* UploadTexture(BaseTexture* texture, Palette* palette)
                     ? static_cast<IDirect3DCubeTexture9*>(ht.texture)->LockRect(D3DCUBEMAP_FACES(f), l, &lr, nullptr, 0)
                     : static_cast<IDirect3DTexture9*>(ht.texture)->LockRect(l, &lr, nullptr, 0);
                 if (SUCCEEDED(lhr)) {
-                    UploadLevel(d, l, src, static_cast<uint8_t*>(lr.pBits), UINT(lr.Pitch), pal);
+                    if (upscale > 1) {
+                        const UINT w = std::max<UINT>(1, d.width >> l), h = std::max<UINT>(1, d.height >> l);
+                        std::vector<uint8_t> native(size_t(w) * h * 4);
+                        UploadLevel(d, l, src, native.data(), w * 4, pal);
+                        UpscaleArgb(native.data(), w * 4, static_cast<uint8_t*>(lr.pBits), UINT(lr.Pitch), w, h, upscale);
+                    } else {
+                        UploadLevel(d, l, src, static_cast<uint8_t*>(lr.pBits), UINT(lr.Pitch), pal);
+                    }
                     if (d.cube)
                         static_cast<IDirect3DCubeTexture9*>(ht.texture)->UnlockRect(D3DCUBEMAP_FACES(f), l);
                     else
@@ -435,6 +477,7 @@ IDirect3DBaseTexture9* UploadTexture(BaseTexture* texture, Palette* palette)
     ht.size = texture->Size;
     ht.palette = palKey;
     ht.bytes = bytes;
+    ht.upscale = upscale;
     ht.lastUsed = g_TextureFrame;
     return ht.texture;
 }
